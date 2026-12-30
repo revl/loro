@@ -8,12 +8,12 @@
 //! `context/import-peer-id-reuse.md`.
 
 use loro_common::{
-    Counter, HasCounterSpan, HasIdSpan, LoroError, LoroResult, LoroValue, PeerID, ID,
+    Counter, HasCounterSpan, LoroError, LoroResult, LoroValue, OrderedMap, PeerID, ID,
 };
 use loro_common::{FxHashMap, FxHashSet};
 use rle::{HasLength, Sliceable};
 
-use super::pending_changes::ClaimedSpans;
+use super::pending_changes::{change_apply_state, ChangeState, ClaimedSpans};
 use crate::{
     arena::SharedArena,
     change::Change,
@@ -265,9 +265,11 @@ impl OpLog {
     /// O(1) fast paths, and unapplied subgraphs memoize causal summaries so batch
     /// and out-of-order multi-peer imports remain near-linear.
     ///
-    /// Unresolved edges may still cover the predecessor, so defer those checks.
-    /// Follow the pending missing-dep index when new history arrives, checking
-    /// affected pending changes before this import mutates anything as well.
+    /// Unresolved edges may still cover the predecessor, so defer those checks. A
+    /// parked change is checked by the import that would apply it, before that import
+    /// mutates anything: see [`Self::replay_unlocking`]. Parked changes that stay
+    /// blocked count as unresolved and are not walked, or each import would pay for
+    /// everything parked before it.
     fn check_changes_include_predecessors(&self, changes: &[Change]) -> LoroResult<()> {
         let head_dominates = |deps: &Frontiers| {
             !self.dag.frontier().is_empty() && self.dag.frontier().iter().all(|f| deps.contains(&f))
@@ -287,29 +289,12 @@ impl OpLog {
         let imported: std::cell::OnceCell<FxHashMap<PeerID, ClaimedSpans<&Change>>> =
             std::cell::OnceCell::new();
         let mut workspace = CausalWorkspace::default();
-        let mut candidates: Vec<&Change> = changes.iter().collect();
-        let mut visited = FxHashSet::default();
-        let mut unlocked_from: FxHashMap<PeerID, Counter> = FxHashMap::default();
-        let mut i = 0;
-        while i < candidates.len() {
-            let change = candidates[i];
-            i += 1;
-            if !visited.insert(change.id) {
-                continue;
-            }
-            if has_unresolved_pending {
-                let id_last = change.id_last();
-                let next_from = unlocked_from.entry(id_last.peer).or_insert(Counter::MIN);
-                if id_last.counter >= *next_from {
-                    candidates.extend(self.pending_changes.waiting_on_range(
-                        id_last.peer,
-                        *next_from,
-                        id_last.counter,
-                    ));
-                    *next_from = id_last.counter.saturating_add(1);
-                }
-            }
-
+        let Unlocked { ends, parked } = self.replay_unlocking(changes);
+        let candidates = changes
+            .iter()
+            .map(|change| (change, false))
+            .chain(parked.into_iter().map(|change| (change, true)));
+        for (change, was_parked) in candidates {
             let id = change.id;
             let target = id.inc(-1);
             if id.counter == 0
@@ -335,13 +320,16 @@ impl OpLog {
 
             if change.deps.iter().any(|dep| {
                 !self.vv().includes_id(dep)
-                    && find_unapplied_source(self, imported_map, dep)
+                    && find_unapplied_source(self, imported_map, &ends, dep)
                         .is_some_and(|src| src.deps.contains(&target))
             }) {
                 continue;
             }
 
-            let summary = workspace.summary_of(self, imported_map, change)?;
+            let summary = workspace.summary_of(self, imported_map, &ends, change)?;
+            // An unlocked change has all its deps, so only trimmed history can leave
+            // its causal past open.
+            debug_assert!(!was_parked || !summary.unresolved || self.is_shallow());
             if summary.unresolved || summary.unapplied_vv.includes_id(target) {
                 continue;
             }
@@ -383,6 +371,87 @@ impl OpLog {
             }
         }
         Ok(())
+    }
+
+    /// Replay on counter ends which changes importing `changes` applies, and return
+    /// where each peer ends up and the parked changes that leave parking.
+    ///
+    /// No change that the import applies is missing from `changes` and `parked`:
+    /// - Readiness is decided by [`change_apply_state`], as in `try_apply_pending` and
+    ///   `extend_pending_changes_with_unknown_lamport`. A change that is ready at some
+    ///   ends is ready (or covered) at greater ones, so the order does not matter.
+    ///   The main pass of `import_changes_to_oplog` looks at the deps only, and
+    ///   [`Self::check_changes_do_not_skip_counters`] has rejected what it would apply
+    ///   without the predecessor.
+    /// - `try_apply_pending` takes the slots of a peer below its known end, for imported
+    ///   and for applied changes. So does this, starting from 0 too. A change that is
+    ///   still blocked waits here in the slot the real pass would move it to.
+    /// - A change that the import drops because of the shallow root counts as applied
+    ///   here, which can only add changes to check.
+    ///
+    /// Overlapping changes need no care: [`Self::check_and_trim_known_part_in_arena`]
+    /// has compared their deps, so they are ready together, and the part of a change
+    /// past a known prefix depends on its predecessor directly.
+    ///
+    /// Every visit of a parked change moves it to a later slot or out of parking, so
+    /// the work is charged to progress that the import then makes.
+    fn replay_unlocking<'a>(&'a self, changes: &'a [Change]) -> Unlocked<'a> {
+        let vv = self.vv();
+        let mut ends: FxHashMap<PeerID, Counter> = FxHashMap::default();
+        let mut parked = Vec::new();
+        // The slots of each peer below this counter have been taken.
+        let mut taken: FxHashMap<PeerID, Counter> = FxHashMap::default();
+        let mut blocked: FxHashMap<PeerID, OrderedMap<Counter, Vec<Visit>>> = FxHashMap::default();
+        let mut queue: Vec<Visit> = changes.iter().rev().map(|c| (c, false)).collect();
+        while let Some((change, was_parked)) = queue.pop() {
+            #[cfg(test)]
+            predecessor_check_cost::count_visit();
+            let peer = change.id.peer;
+            let end_of = |peer: PeerID| {
+                ends.get(&peer)
+                    .or_else(|| vv.get(&peer))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let mut end = end_of(peer);
+            match change_apply_state(end_of, self.dag.shallow_since_vv(), change) {
+                ChangeState::AwaitingMissingDependency(dep) => {
+                    let slots = blocked.entry(dep.peer).or_default();
+                    slots
+                        .entry(dep.counter)
+                        .or_default()
+                        .push((change, was_parked));
+                }
+                ChangeState::Applied
+                | ChangeState::CanApplyDirectly
+                | ChangeState::DependsOnTrimmedHistory => {
+                    if change.ctr_end() > end {
+                        end = change.ctr_end();
+                        ends.insert(peer, end);
+                    }
+                    if was_parked {
+                        parked.push(change);
+                    }
+                }
+            }
+
+            let taken = taken.entry(peer).or_insert(0);
+            if *taken < end {
+                queue.extend(
+                    self.pending_changes
+                        .waiting_on_range(peer, *taken, end - 1)
+                        .map(|change| (change, true)),
+                );
+                *taken = end;
+            }
+            if let Some(slots) = blocked.get_mut(&peer) {
+                while let Some(slot) = slots.first_entry().filter(|slot| *slot.key() < end) {
+                    queue.extend(slot.remove());
+                }
+            }
+        }
+
+        Unlocked { ends, parked }
     }
 
     fn check_known_part_of_change(
@@ -921,10 +990,25 @@ fn merge_im_vv(dst: &mut ImVersionVector, src: &ImVersionVector) {
     }
 }
 
+/// A change that [`OpLog::replay_unlocking`] looks at, and whether it was parked before.
+type Visit<'a> = (&'a Change, bool);
+
+/// What [`OpLog::replay_unlocking`] found.
+struct Unlocked<'a> {
+    /// The counter ends after the import, of the peers that it advances.
+    ends: FxHashMap<PeerID, Counter>,
+    /// The parked changes that the import takes out of parking.
+    parked: Vec<&'a Change>,
+}
+
+/// The change holding `dep`, an id that the op log does not have. `None` if it is
+/// missing, or parked and still blocked after the import, which advances its peers to
+/// `ends`.
 #[inline]
 fn find_unapplied_source<'a>(
     oplog: &'a OpLog,
     imported: &'a FxHashMap<PeerID, ClaimedSpans<&'a Change>>,
+    ends: &FxHashMap<PeerID, Counter>,
     dep: ID,
 ) -> Option<&'a Change> {
     imported
@@ -936,6 +1020,7 @@ fn find_unapplied_source<'a>(
                 .map(|(_, _, c)| c)
         })
         .or_else(|| {
+            ends.get(&dep.peer).filter(|&&end| dep.counter < end)?;
             oplog
                 .pending_changes
                 .claims_in(dep.peer, dep.counter, dep.counter + 1)
@@ -964,6 +1049,7 @@ impl<'a> CausalWorkspace<'a> {
         &mut self,
         oplog: &'a OpLog,
         imported: &'a FxHashMap<PeerID, ClaimedSpans<&'a Change>>,
+        ends: &FxHashMap<PeerID, Counter>,
         root: &'a Change,
     ) -> LoroResult<CausalSummary> {
         if let Some(cached) = self.memo.get(&root.id) {
@@ -1000,7 +1086,7 @@ impl<'a> CausalWorkspace<'a> {
                     continue;
                 }
 
-                let Some(child) = find_unapplied_source(oplog, imported, dep) else {
+                let Some(child) = find_unapplied_source(oplog, imported, ends, dep) else {
                     frame.local.unresolved = true;
                     continue;
                 };
@@ -1027,6 +1113,8 @@ impl<'a> CausalWorkspace<'a> {
                 continue;
             }
 
+            #[cfg(test)]
+            predecessor_check_cost::count_visit();
             let finished = self.call_stack.pop().unwrap();
             self.on_stack.remove(&node_id);
             self.memo.insert(node_id, finished.local);
@@ -1437,5 +1525,79 @@ mod two_arena_tests {
             .check_known_text_in_cold_block(&incoming, &arena, 0, 40)
             .unwrap_err();
         assert!(matches!(err, LoroError::UsedOpID { id } if id == ID::new(1, 1)));
+    }
+}
+
+/// `check_changes_include_predecessors` must not pay for what stays parked. The tests
+/// count the changes it looks at instead of measuring time.
+#[cfg(test)]
+mod predecessor_check_cost {
+    use std::cell::Cell;
+
+    use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+
+    use crate::{encoding::ExportMode, LoroDoc};
+
+    std::thread_local!(static VISITS: Cell<usize> = const { Cell::new(0) });
+
+    pub(super) fn count_visit() {
+        VISITS.with(|visits| visits.set(visits.get() + 1));
+    }
+
+    /// Two authors take turns, each importing the other's edit before writing, so no
+    /// change but the first depends on its own predecessor directly. One update each.
+    fn alternating_updates(len: usize) -> (LoroDoc, Vec<Vec<u8>>) {
+        let docs = [1, 2].map(|peer| {
+            let doc = LoroDoc::new_auto_commit();
+            doc.set_peer_id(peer).unwrap();
+            doc
+        });
+        let mut updates = Vec::new();
+        for i in 0..len {
+            let (me, other) = (&docs[i % 2], &docs[1 - i % 2]);
+            let before = me.oplog_vv();
+            me.get_text("text").insert_unicode(i, "x").unwrap();
+            me.commit_then_renew();
+            let update = me.export(ExportMode::updates(&before)).unwrap();
+            other.import(&update).unwrap();
+            updates.push(update);
+        }
+        let [_, last] = docs;
+        (last, updates)
+    }
+
+    /// The changes looked at while a new doc imports `updates` in `order`.
+    fn visits(expected: &LoroDoc, updates: &[Vec<u8>], order: &[usize]) -> usize {
+        let doc = LoroDoc::new_auto_commit();
+        VISITS.with(|visits| visits.set(0));
+        for &i in order {
+            doc.import(&updates[i]).unwrap();
+        }
+        assert_eq!(doc.oplog_vv(), expected.oplog_vv());
+        assert_eq!(doc.get_deep_value(), expected.get_deep_value());
+        VISITS.with(Cell::get)
+    }
+
+    #[test]
+    fn out_of_order_imports_look_at_each_change_a_few_times() {
+        const LEN: usize = 512;
+        let (expected, updates) = alternating_updates(LEN);
+        let by_author = |first: usize| -> Vec<usize> {
+            let of = |author: usize| (author..LEN).step_by(2);
+            of(first).chain(of(1 - first)).collect()
+        };
+        let mut random: Vec<usize> = (0..LEN).collect();
+        random.shuffle(&mut StdRng::seed_from_u64(1));
+        for (name, order) in [
+            ("in order", (0..LEN).collect::<Vec<_>>()),
+            ("second author first", by_author(1)),
+            ("first author first", by_author(0)),
+            ("reversed", (0..LEN).rev().collect()),
+            ("both first changes last", (2..LEN).chain([1, 0]).collect()),
+            ("random", random),
+        ] {
+            let visits = visits(&expected, &updates, &order);
+            assert!(visits <= 6 * LEN, "{name}: {visits} visits");
+        }
     }
 }
