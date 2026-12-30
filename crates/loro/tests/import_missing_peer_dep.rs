@@ -467,3 +467,37 @@ fn check_random_delivery(seed: u64) -> (usize, usize) {
     assert_eq!(doc.oplog_frontiers(), expected.oplog_frontiers());
     (rejected, unlocked)
 }
+
+/// No change can hold the greatest counter, as its end would not fit.
+#[test]
+fn dep_on_the_greatest_counter_stays_missing() {
+    let unreachable = |peer| ID::new(peer, i32::MAX);
+    // The dep's peer is in the import, parked before it, in the history, or unknown.
+    for (parked_first, known, peer) in [
+        (false, false, 2),
+        (true, false, 2),
+        (false, true, 2),
+        (false, false, 7),
+    ] {
+        let mut json = history();
+        let last = json.changes.iter_mut().find(|c| c.id == ID::new(1, 1));
+        last.unwrap().deps = vec![unreachable(peer)];
+        let mut others = json.clone();
+        others.changes.retain(|c| c.id != ID::new(1, 1));
+        let doc = LoroDoc::new();
+        if parked_first {
+            let mut parked = others.clone();
+            parked.changes.retain(|c| c.id == ID::new(2, 0));
+            let status = doc.import_json_updates(parked).unwrap();
+            assert!(status.pending.is_some());
+            json.changes.retain(|c| c.id == ID::new(1, 1));
+        } else if known {
+            doc.import_json_updates(others.clone()).unwrap();
+        }
+        let status = doc.import_json_updates(json).unwrap();
+        assert!(status.pending.is_some());
+        doc.import_json_updates(others).unwrap();
+        assert_eq!(doc.len_changes(), 2);
+        assert_usable(&doc);
+    }
+}
